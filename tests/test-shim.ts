@@ -3,7 +3,7 @@ import {describe, it} from 'node:test';
 // @ts-ignore
 import assert from 'node:assert/strict';
 
-export {describe, it};
+export {describe, it, assert};
 
 export function expect(actual: unknown, message?: string) {
   return {

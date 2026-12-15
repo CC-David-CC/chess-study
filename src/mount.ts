@@ -10,7 +10,7 @@ interface HostLike {
   w?: {
     title?: string;
     ownerSub?: string;
-    launchContext?: {version: 1; storage: 'mirror'; path: string; owner: string};
+    launchContext?: {version: 1; storage: 'mirror' | 'temporary'; path: string; owner: string};
   };
 }
 

@@ -1,5 +1,4 @@
-import { describe, it } from './test-shim.ts';
-import assert from 'node:assert/strict';
+import { describe, it, assert } from './test-shim.ts';
 import { computeLayout } from '../src/view/run.ts';
 import { ChessStudySession } from '../src/model/chessSession.ts';
 
@@ -29,7 +28,8 @@ describe('Chess Study dynamic layout metrics', () => {
 
   it('verifies game state and FEN integrity during mid-game resizing', () => {
     const session = ChessStudySession.startGame('w', 2, 42);
-    session.move({ from: 'e2', to: 'e4' });
+    assert.ok(session.move('e2', 'e4').ok);
+    assert.deepStrictEqual(session.history, ['e4']);
     const fenBefore = session.fen();
     const historyBefore = [...session.history];
 

@@ -4,11 +4,18 @@ import {ChessStudySession,type Difficulty,type PlayerSide} from '../model/chessS
 import {EXERCISES,exerciseById} from '../model/exercises.ts';
 import {decodeSave,encodeSave,sessionFromSave} from '../model/save.ts';
 
-interface Host{
+import {studyFiles} from './studyFiles.ts';
+
+type StudyFileContext={storage?:'mirror'|'temporary';owner:string;valid():boolean;path(value:string):string;name(value:string):string;files:{read(path:string):Promise<{data:Uint8Array;version:string;status?:string}>;write(path:string,data:Uint8Array|string,version:string|null):Promise<{version:string;status?:string}>;stat?(path:string):Promise<{version:string;status?:string}>;subscribe?(callback:()=>void):()=>void;sync():Promise<unknown>}};
+
+export interface Host{
+ session?():{public:{kind:string}}|null;
+ desktop?:{render():void};
  signal:AbortSignal;
- w?:{title?:string;ownerSub?:string;launchContext?:{version:1;storage:'mirror';path:string;owner:string};chessStudy?:{dirty:boolean}};
+ w?:{title?:string;ownerSub?:string;launchContext?:{version:1;storage:'mirror'|'temporary';path:string;owner:string};chessStudy?:{dirty:boolean}};
  ui:{make(tag:string,className?:string,text?:string):HTMLElement;textButton(label:string,action:()=>void):HTMLButtonElement;appInput(label:string,value?:string):HTMLInputElement;confirm(message:string,options?:Record<string,unknown>):Promise<boolean>};
- storage:{signedInSubject():string;mirrorFileContext():Promise<{owner:string;valid():boolean;path(value:string):string;name(value:string):string;files:{read(path:string):Promise<{data:Uint8Array;version:string;status?:string}>;write(path:string,data:Uint8Array|string,version:string|null):Promise<{version:string;status?:string}>;stat?(path:string):Promise<{version:string;status?:string}>;subscribe?(callback:()=>void):()=>void;sync():Promise<unknown>}}>;pickFile(options:{extensions:string[];signal?:AbortSignal}):Promise<string|null>;pickFolder(options:{signal?:AbortSignal}):Promise<string|null>};
+ storage:{signedInSubject():string|null;workspaceOwner?():string|null;
+  workspaceMirrorContext?():Promise<StudyFileContext>;mirrorFileContext():Promise<StudyFileContext>;pickFile(options:{extensions:string[];signal?:AbortSignal}):Promise<string|null>;pickFolder(options:{signal?:AbortSignal}):Promise<string|null>};
 }
 
 export interface ViewHandle{dispose():void}
@@ -42,16 +49,16 @@ const FILES='abcdefgh';
 const GLYPHS:Record<string,string>={k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
 
 export async function startView(container:HTMLElement,signal:AbortSignal,host:Host,createWorker:WorkerFactory):Promise<ViewHandle>{
- const doc=container.ownerDocument,{make,textButton,appInput}=host.ui,owner=host.storage.signedInSubject();
+ const doc=container.ownerDocument,{make,textButton,appInput}=host.ui,files=studyFiles(host),{owner,guest}=files;
  if(host.w)host.w.ownerSub=owner;
  const windowState=host.w?.chessStudy??{dirty:false};if(host.w)host.w.chessStudy=windowState;
  let session:ChessStudySession;
  try{session=ChessStudySession.startGame('w',2,Date.now())}catch{session=ChessStudySession.startGame('w',2)}
- let paused=true,disposed=false,dirty=false,selected:Square|null=null,promotion='q',aiWorker:Worker|null=null,aiId=0,thinking=false,unwatch=()=>{},watchSerial=0,watchCheck=0,savedPath:string|null=null,savedVersion:string|null=null,reduction=false,busy=false,revision=0,resizeObserver:ResizeObserver|null=null;
- const status=make('div','chess-status app-status','Paused. Choose a mode and press Resume.');status.setAttribute('role','status');status.setAttribute('aria-live','polite');
+ let paused=Boolean(host.w?.launchContext),disposed=false,dirty=false,selected:Square|null=null,promotion='q',aiWorker:Worker|null=null,aiId=0,thinking=false,unwatch=()=>{},watchSerial=0,watchCheck=0,savedPath:string|null=null,savedVersion:string|null=null,reduction=false,busy=false,revision=0,resizeObserver:ResizeObserver|null=null;
+ const status=make('div','chess-status app-status',paused?'Opening study…':'White to move. Select a piece to begin.');status.setAttribute('role','status');status.setAttribute('aria-live','polite');
  const warning=make('div','chess-warning','');warning.hidden=true;warning.setAttribute('role','status');
  const audio=new SynthAudio();audio.setVolume(.35);
- const valid=()=>!disposed&&!signal.aborted&&container.isConnected&&owner===host.storage.signedInSubject();
+ const valid=()=>!disposed&&!signal.aborted&&container.isConnected&&files.valid();
  const tell=(message:string)=>{if(valid())status.textContent=message};
  const mark=()=>{revision++;dirty=true;windowState.dirty=true};
  const clearDirty=()=>{dirty=false;windowState.dirty=false};
@@ -63,7 +70,7 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
 
  const shell=make('div','chess-shell');
  const heading=make('div','chess-heading');
- heading.append(make('h2','chess-title','Chess Study'),make('p','chess-subtitle','Legal chess with a bounded local opponent and eight short tactics.'));
+ heading.append(make('h2','chess-title','Chess Study'),make('p','chess-subtitle','Play the computer or solve eight short puzzles.'));
  const toolbar=make('div','chess-toolbar');
  const mode=select('Study mode',[['game','Play vs local AI'],['exercise','Tactical exercises']]);
  const side=select('Play as',[['w','White'],['b','Black']]);
@@ -72,8 +79,8 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
  const exercise=select('Exercise',EXERCISES.map(item=>[item.id,item.name]));exercise.hidden=true;
  const newGame=button('New game',()=>void reset());
  const pause=button('Resume',()=>togglePause());
- const openButton=button('Open from My files',()=>void open());
- const saveButton=button('Save to My files',()=>void save());
+ const openButton=button(guest?'Open temporary files':'Open from My files',()=>void open());
+ const saveButton=button(guest?'Save to temporary files':'Save to My files',()=>void save());
  toolbar.append(mode,side,exercise,difficulty,newGame,pause,openButton,saveButton);
 
  const main=make('div','chess-main'),left=make('div','chess-left'),right=make('div','chess-right');
@@ -83,7 +90,7 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
  left.append(board,boardNote);
 
  const guide=make('div','chess-guide');
- guide.innerHTML='<div class="chess-guide-face" aria-hidden="true">♞</div><strong>Study guide</strong><span>Final Rive artwork pending. Hints and move feedback are live.</span>';
+ guide.innerHTML='<div class="chess-guide-face" aria-hidden="true">♞</div><strong>Study guide</strong><span>Select a piece, then a marked square. Try e2 to e4 as White, or choose Hint for help.</span>';
  const info=make('div','chess-info');
  const history=make('div','chess-history');
  const controls=make('div','chess-controls');
@@ -91,7 +98,7 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
  const promotionSelect=select('Promotion piece',[['q','Queen'],['r','Rook'],['b','Bishop'],['n','Knight']]);promotionLabel.append(promotionSelect);
  const undo=button('Undo turn',()=>undoMove());
  const hint=button('Hint',()=>showHint());
- controls.append(promotionLabel,undo,hint,button('Pause',()=>togglePause()));
+ controls.append(promotionLabel,undo,hint);
  right.append(guide,info,history);
 
  const settings=doc.createElement('details'),settingsSummary=make('summary','','Settings');
@@ -103,11 +110,12 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
  settings.className='chess-settings';settings.append(settingsSummary,soundLabel,volumeLabel,reducedLabel,contrastLabel);
 
  const help=doc.createElement('details'),helpSummary=make('summary','','How to play');
- help.append(helpSummary,make('p','','Select one of your pieces, then a legal destination. Choose a promotion piece before moving a pawn to the last rank. Play as either color; the local AI searches with a bounded worker and only accepts replies for the current position. Exercises provide one-move tactical goals.'));
+ help.append(helpSummary,make('p','','Select one of your pieces, then a legal destination. Choose a promotion piece before moving a pawn to the last rank. Choose a side and difficulty, then New game. For a puzzle, choose Tactical exercises and New game. Press H for a hint, U to undo or Escape to pause and resume.'));
 
  const savePanel=doc.createElement('details'),saveSummary=make('summary','','Save location'),saveFields=make('div','chess-save-fields');
  const path=appInput('Chess save path',host.w?.launchContext?.path||'/Chess Study.game.json'),folder=button('Choose folder',()=>void chooseFolder());
  saveFields.append(path,folder);savePanel.className='chess-save';savePanel.append(saveSummary,saveFields);
+ if(guest)savePanel.append(make('p','','Guest saves stay in this tab. Download a copy from Files before leaving.'));
  right.append(controls,settings,help,savePanel,warning);
  main.append(left,right);shell.append(heading,toolbar,main,status);container.append(shell);
 
@@ -225,7 +233,10 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
    clearWatch();selected=null;
    const selectedSide=side.value as PlayerSide,selectedDifficulty=Number(difficulty.value) as Difficulty;
    session=modeChoice==='exercise'?ChessStudySession.startExercise(exerciseChoice,selectedDifficulty):ChessStudySession.startGame(selectedSide,selectedDifficulty,Date.now());
-   revision++;paused=true;clearDirty();savedPath=null;savedVersion=null;if(host.w)delete host.w.launchContext;tell('New study ready. Press Resume to play.');draw();
+   revision++;paused=false;clearDirty();savedPath=null;savedVersion=null;
+   path.value='/Chess Study.game.json';files.reset();
+   tell(session.isAiTurn()?'Local AI is thinking…':'New study ready. Select a piece to begin.');
+   draw();scheduleAi();
   }catch(error){tell('Could not start a new study: '+(error instanceof Error?error.message:'unknown error'))}
   finally{setBusy(false)}
  }
@@ -240,7 +251,7 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
   setBusy(true);windowState.dirty=true;stopAi();paused=true;draw();
   let committed=false;
   try{
-   const c=await host.storage.mirrorFileContext(),p=c.path(requested);
+   const c=await files.context(),p=c.path(requested);
    if(!p.toLowerCase().endsWith('.game.json'))throw Error('Use a .game.json file name.');
    let expected:string|null=null;
    try{
@@ -257,9 +268,9 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
    if(!valid()||!c.valid())return;
    if(session===live&&revision===atRevision){savedPath=p;savedVersion=result.version;if(path.value===requested)path.value=p;clearDirty()}else mark();
    committed=true;
-   if(host.w){host.w.title=p.split('/').pop()+' — Chess Study';host.w.launchContext=Object.freeze({version:1,storage:'mirror',path:p,owner})}
+   files.bind(p);
    watch(c,p,result.version);
-   tell(result.status==='conflict'?'Saved on this device with conflicting copies. Resolve them in Files.':session!==live||revision!==atRevision?'Saved an earlier study; newer changes are unsaved.':'Saved to My files; syncing with the server.');
+   tell(result.status==='conflict'?'Saved on this device with conflicting copies. Resolve them in Files.':session!==live||revision!==atRevision?'Saved an earlier study; newer changes are unsaved.':guest?'Saved to temporary files in this tab. Download a copy from Files before leaving.':'Saved to My files; syncing with the server.');
   }catch(error){tell('Could not save: '+(error instanceof Error?error.message:'unknown error'))}
   finally{
    if(!committed&&valid()&&revision===atRevision){dirty=wasDirty;windowState.dirty=wasDirty}
@@ -275,7 +286,7 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
    if(!valid())return;
    if(session!==live||revision!==atRevision||encodeSave(live)!==before)throw Error('The study changed while confirming. Try again.');
    const choice=selectedPath||await host.storage.pickFile({extensions:['.json'],signal});if(!choice||!valid())return;
-   const c=await host.storage.mirrorFileContext(),p=c.path(choice),file=await c.files.read(p);
+   const c=await files.context(),p=c.path(choice),file=await c.files.read(p);
    if(!valid()||!c.valid())return;
    if(file.status==='conflict')throw Error('Resolve the conflict in Files first.');
    if(file.data.byteLength>8*1024*1024)throw Error('Study file is too large.');
@@ -284,12 +295,12 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
    if(session!==live||revision!==atRevision||encodeSave(live)!==before)throw Error('The study changed while opening. Try again.');
    session=replacement;revision++;selected=null;side.value=session.side;difficulty.value=String(session.difficulty);mode.value=session.exerciseId?'exercise':'game';
    if(session.exerciseId)exercise.value=session.exerciseId;exercise.hidden=mode.value!=='exercise';paused=true;savedPath=p;savedVersion=file.version;path.value=p;clearDirty();
-   if(host.w){host.w.title=p.split('/').pop()+' — Chess Study';host.w.launchContext=Object.freeze({version:1,storage:'mirror',path:p,owner})}
+   files.bind(p);
    watch(c,p,file.version);tell('Study loaded and paused. Press Resume to continue.');draw();
   }catch(error){tell('Could not open: '+(error instanceof Error?error.message:'unknown error'))}
   finally{setBusy(false)}
  }
- async function chooseFolder(){try{const folderPath=await host.storage.pickFolder({signal});if(folderPath===null||!valid())return;const c=await host.storage.mirrorFileContext();if(!valid()||!c.valid())return;path.value=c.path((folderPath==='/'?'':folderPath)+'/'+c.name(path.value.split('/').pop()||'Chess Study.game.json'))}catch(error){tell('Could not choose folder: '+(error instanceof Error?error.message:'unknown error'))}}
+ async function chooseFolder(){try{const folderPath=await host.storage.pickFolder({signal});if(folderPath===null||!valid())return;const c=await files.context();if(!valid()||!c.valid())return;path.value=c.path((folderPath==='/'?'':folderPath)+'/'+c.name(path.value.split('/').pop()||'Chess Study.game.json'))}catch(error){tell('Could not choose folder: '+(error instanceof Error?error.message:'unknown error'))}}
 
  mode.addEventListener('change',()=>{exercise.hidden=mode.value!=='exercise';side.disabled=mode.value==='exercise';tell(mode.value==='exercise'?'Choose an exercise, then New game.':'Choose a side and difficulty, then New game.')});
  promotionSelect.addEventListener('change',()=>promotion=promotionSelect.value);
@@ -307,8 +318,8 @@ export async function startView(container:HTMLElement,signal:AbortSignal,host:Ho
  resizeObserver.observe(left);
  window.addEventListener('blur',suspend);doc.addEventListener('visibilitychange',visibility);
  draw();frame=requestAnimationFrame(paint);
- if(host.w?.launchContext?.storage==='mirror'&&host.w.launchContext.owner===owner){const initialPath=host.w.launchContext.path;path.value=initialPath;const openWhenConnected=(attempt=0):void=>{if(disposed||signal.aborted)return;if(!container.isConnected&&attempt<60)setTimeout(()=>openWhenConnected(attempt+1),16);else if(valid())void open(initialPath)};queueMicrotask(()=>openWhenConnected())}
- else tell('Choose a game or exercise, then press Resume.');
+ if(host.w?.launchContext&&files.valid()){const initialPath=host.w.launchContext.path;path.value=initialPath;const openWhenConnected=(attempt=0):void=>{if(disposed||signal.aborted)return;if(!container.isConnected&&attempt<60)setTimeout(()=>openWhenConnected(attempt+1),16);else if(valid())void open(initialPath)};queueMicrotask(()=>openWhenConnected())}
+
 
  return {dispose(){
   if(disposed)return;disposed=true;cancelAnimationFrame(frame);stopAi();clearWatch();resizeObserver?.disconnect();windowObserver?.disconnect();board.removeEventListener('pointerdown',boardPointer);board.removeEventListener('keydown',keyboard);window.removeEventListener('blur',suspend);doc.removeEventListener('visibilitychange',visibility);audio.dispose();container.replaceChildren();
